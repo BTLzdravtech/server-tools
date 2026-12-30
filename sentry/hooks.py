@@ -43,6 +43,7 @@ HAS_SENTRY_SDK = True
 _ORIGINAL_APPLICATION_CALL = None
 try:
     import sentry_sdk
+    from sentry_sdk.integrations import logging as sentry_logging
     from sentry_sdk.integrations.logging import ignore_logger
     from sentry_sdk.integrations.threading import ThreadingIntegration
     from sentry_sdk.integrations.wsgi import SentryWsgiMiddleware
@@ -99,7 +100,7 @@ def get_odoo_commit(odoo_dir):
         _logger.debug("Odoo directory: '%s' not a valid git repository", odoo_dir)
 
 
-def initialize_sentry(config):
+def initialize_sentry(config):  # noqa: C901
     """Setup an instance of :class:`sentry_sdk.Client`.
     :param config: Sentry configuration
     :param client: class used to instantiate the sentry_sdk client.
@@ -138,6 +139,22 @@ def initialize_sentry(config):
             options["environment"] = "production"
     # ---------------------------------- END ----------------------------------------- #
 
+    # ------------------------ BTL Code Changes - START ------------------------------ #
+    # Sentry Logs, off by default. Values are strings when read from odoo.conf.
+    logs_enabled = str(config.get("sentry_logs_enabled", "")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    options["enable_logs"] = logs_enabled
+    if logs_enabled:
+        options["logging_level"] = const.get_sentry_logging(
+            config.get("sentry_logging_level", const.DEFAULT_LOG_LEVEL),
+            config.get("sentry_logs_level", const.DEFAULT_LOG_LEVEL),
+        )
+    # ---------------------------------- END ----------------------------------------- #
+
     exclude_loggers = const.split_multiple(
         config.get("sentry_exclude_loggers", const.DEFAULT_EXCLUDE_LOGGERS)
     )
@@ -168,6 +185,11 @@ def initialize_sentry(config):
     if exclude_loggers:
         for item in exclude_loggers:
             ignore_logger(item)
+            # -------------------- BTL Code Changes - START -------------------------- #
+            # Newer sentry_sdk versions keep a separate ignore list for logs
+            if hasattr(sentry_logging, "ignore_logger_for_sentry_logs"):
+                sentry_logging.ignore_logger_for_sentry_logs(item)
+            # ------------------------------ END ------------------------------------- #
 
     global _ORIGINAL_APPLICATION_CALL
 

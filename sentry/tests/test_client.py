@@ -6,6 +6,8 @@ import logging
 import sys
 from unittest.mock import patch
 
+from sentry_sdk.consts import DEFAULT_OPTIONS
+from sentry_sdk.integrations import logging as sentry_logging
 from sentry_sdk.integrations.logging import _IGNORED_LOGGERS
 from sentry_sdk.integrations.wsgi import SentryWsgiMiddleware
 from sentry_sdk.transport import HttpTransport
@@ -25,6 +27,9 @@ RELEASE = "test@1.2.3"
 def remove_handler_ignore(handler_name):
     """Removes handlers of handlers ignored list."""
     _IGNORED_LOGGERS.discard(handler_name)
+    # Newer sentry_sdk versions keep a separate ignore list for logs
+    if hasattr(sentry_logging, "unignore_logger_for_sentry_logs"):
+        sentry_logging.unignore_logger_for_sentry_logs(handler_name)
 
 
 class TestException(exceptions.UserError):
@@ -39,7 +44,9 @@ class InMemoryTransport(HttpTransport):
     dependencies: https://git.io/vyGO3
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, options, *args, **kwargs):
+        # sentry_sdk >= 2.23 reads the options of the client's transport
+        self.options = {**DEFAULT_OPTIONS, **options}
         self.events = []
         self.envelopes = []
 
@@ -55,6 +62,15 @@ class InMemoryTransport(HttpTransport):
             ):
                 return event
         return False
+
+    def log_messages(self):
+        return [
+            log["body"]
+            for envelope in self.envelopes
+            for item in envelope.items
+            if item.type == "log"
+            for log in item.payload.json["items"]
+        ]
 
     def flush(self, *args, **kwargs):
         pass
@@ -239,6 +255,43 @@ class TestClientSetup(TransactionCase):
         self.log(level, msg)
         level = "warning"
         self.assertEventCaptured(client, level, msg)
+
+    def _logs_for(self, options):
+        self.patch_config(options)
+        client = initialize_sentry(sentry_hooks.sentry_config)._client
+        client.transport = InMemoryTransport({"dsn": self.dsn})
+        self.log(logging.INFO, "info")
+        self.log(logging.WARNING, exceptions.UserError("user message"))
+        self.log(logging.ERROR, "error")
+        client.flush()
+        return client.transport.log_messages()
+
+    def test_logs_disabled_by_default(self):
+        self.assertEqual(self._logs_for({}), [])
+
+    def test_logs_disabled_by_string(self):
+        self.assertEqual(self._logs_for({"sentry_logs_enabled": "False"}), [])
+
+    def test_logs_enabled(self):
+        """Logs contain messages for users, which are ignored as events"""
+        logs = self._logs_for({"sentry_logs_enabled": "true"})
+        self.assertEqual(logs, ["user message", "error"])
+
+    def test_logs_exclude_logger(self):
+        logs = self._logs_for(
+            {
+                "sentry_logs_enabled": "true",
+                "sentry_exclude_loggers": self.logger.name,
+            }
+        )
+        remove_handler_ignore(self.logger.name)
+        self.assertEqual(logs, [])
+
+    def test_logs_level(self):
+        logs = self._logs_for(
+            {"sentry_logs_enabled": "true", "sentry_logs_level": "error"}
+        )
+        self.assertEqual(logs, ["error"])
 
     def test_undefined_to_int(self):
         self.assertIsNone(to_int_if_defined(""))

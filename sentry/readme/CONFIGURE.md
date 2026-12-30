@@ -33,3 +33,5 @@ options:
     sentry_release = 1.3.2
     sentry_odoo_dir = /home/odoo/odoo/
     sentry_startup_message = true
+    sentry_logs_enabled = false
+    sentry_logs_level = warn
