@@ -4,6 +4,7 @@
 import inspect
 import logging
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sentry_sdk.consts import DEFAULT_OPTIONS
@@ -14,11 +15,12 @@ from sentry_sdk.transport import HttpTransport
 
 import odoo.http
 from odoo import exceptions
+from odoo.http import Session
 from odoo.tests import TransactionCase
 
 from .. import hooks as sentry_hooks
 from ..const import to_int_if_defined
-from ..hooks import before_send, initialize_sentry
+from ..hooks import before_send, before_send_log, initialize_sentry
 
 GIT_SHA = "d670460b4b4aece5915caf5c68d12f560a9fe3e4"
 RELEASE = "test@1.2.3"
@@ -63,9 +65,9 @@ class InMemoryTransport(HttpTransport):
                 return event
         return False
 
-    def log_messages(self):
+    def logs(self):
         return [
-            log["body"]
+            log
             for envelope in self.envelopes
             for item in envelope.items
             if item.type == "log"
@@ -264,7 +266,8 @@ class TestClientSetup(TransactionCase):
         self.log(logging.WARNING, exceptions.UserError("user message"))
         self.log(logging.ERROR, "error")
         client.flush()
-        return client.transport.log_messages()
+        self.sent_logs = client.transport.logs()
+        return [log["body"] for log in self.sent_logs]
 
     def test_logs_disabled_by_default(self):
         self.assertEqual(self._logs_for({}), [])
@@ -286,6 +289,125 @@ class TestClientSetup(TransactionCase):
         )
         remove_handler_ignore(self.logger.name)
         self.assertEqual(logs, [])
+
+    def _attributes_for(self, params=None, **values):
+        request = SimpleNamespace(
+            env=SimpleNamespace(uid=7),
+            session=Session({"uid": 7, "login": "user@example.com"}, "sid"),
+            params=params or {},
+            httprequest=SimpleNamespace(
+                path="/web/dataset", url="http://example.com/web?token=secret"
+            ),
+        )
+        request.__dict__.update(values)
+        return self._send_log(request)
+
+    def _send_log(self, request):
+        with patch("odoo.http.request", new=request):
+            log = before_send_log({"body": "message", "attributes": {}}, {})
+        self.assertEqual(log["body"], "message")
+        self.assertNotIn("secret", str(log))
+        return log["attributes"]
+
+    def test_logs_request_attributes(self):
+        basic = {
+            "user.id": "7",
+            "user.email": "user@example.com",
+            "url.path": "/web/dataset",
+        }
+        self.assertEqual(self._attributes_for(), basic)
+        # Before the environment exists, the user of the session is used
+        self.assertEqual(self._attributes_for(env=None), basic)
+
+    def test_logs_api_user(self):
+        """With an API key there is a user, but no login in the session"""
+        session = Session({"uid": None, "login": None}, "sid")
+        self.assertEqual(
+            self._attributes_for(session=session),
+            {"user.id": "7", "url.path": "/web/dataset"},
+        )
+
+    def test_logs_switched_user(self):
+        """The login of the session belongs to the person who signed in"""
+        for uid, extra in ((1, {}), (7, {"impersonate_from_uid": 2})):
+            session = Session({"uid": uid, "login": "a@example.com", **extra}, "sid")
+            attributes = self._attributes_for(
+                env=SimpleNamespace(uid=uid), session=session
+            )
+            self.assertEqual(attributes["user.id"], str(uid))
+            self.assertNotIn("user.email", attributes)
+
+    def test_logs_no_values_as_company_ids(self):
+        for value in ("secret", ["secret"], [{"name": "secret"}]):
+            context = {"allowed_company_ids": value}
+            attributes = self._attributes_for(
+                {"model": "x", "method": "y", "kwargs": {"context": context}}
+            )
+            self.assertNotIn("odoo.company_ids", attributes)
+
+    def test_logs_call_attributes(self):
+        attributes = self._attributes_for(
+            {
+                "model": "sale.order",
+                "method": "web_save",
+                "args": [[12, 15], {"note": "secret"}],
+                "kwargs": {"context": {"allowed_company_ids": [8, 1]}},
+            }
+        )
+        self.assertEqual(attributes["odoo.model"], "sale.order")
+        self.assertEqual(attributes["odoo.method"], "web_save")
+        self.assertEqual(attributes["odoo.record_ids"], "12,15")
+        self.assertEqual(attributes["odoo.company_ids"], "8,1")
+
+    def test_logs_json2_attributes(self):
+        attributes = self._attributes_for(
+            {
+                "__model__": "sale.order",
+                "__method__": "action_confirm",
+                "ids": [12],
+                "context": {"allowed_company_ids": [8]},
+                "note": "secret",
+            }
+        )
+        self.assertEqual(attributes["odoo.model"], "sale.order")
+        self.assertEqual(attributes["odoo.method"], "action_confirm")
+        self.assertEqual(attributes["odoo.record_ids"], "12")
+        self.assertEqual(attributes["odoo.company_ids"], "8")
+
+    def test_logs_no_values_as_record_ids(self):
+        for first in (
+            [{"name": "secret"}],
+            [["name", "=", "secret"]],
+            "secret",
+            [],
+            [False],
+        ):
+            attributes = self._attributes_for(
+                {"model": "res.partner", "method": "x", "args": [first], "kwargs": {}}
+            )
+            self.assertNotIn("odoo.record_ids", attributes)
+        attributes = self._attributes_for(
+            {"model": "res.partner", "method": "x", "args": [list(range(100))]}
+        )
+        self.assertEqual(len(attributes["odoo.record_ids"].split(",")), 20)
+
+    def test_logs_without_request(self):
+        self.assertEqual(self._send_log(None), {})
+
+    def test_logs_broken_request(self):
+        """The log line is still sent when the request cannot be read"""
+        self.assertEqual(self._send_log(SimpleNamespace()), {})
+
+    def test_logs_request_attributes_are_sent(self):
+        with patch("odoo.addons.sentry.hooks.before_send_log") as hook:
+            hook.side_effect = lambda log, hint: (
+                log["attributes"].update({"user.id": "7"}) or log
+            )
+            self._logs_for({"sentry_logs_enabled": "true"})
+        self.assertEqual(
+            [log["attributes"]["user.id"]["value"] for log in self.sent_logs],
+            ["7", "7"],
+        )
 
     def test_logs_level(self):
         logs = self._logs_for(

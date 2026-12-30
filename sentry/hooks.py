@@ -90,6 +90,67 @@ def before_send(event, hint):
     return event
 
 
+# ------------------------ BTL Code Changes - START ------------------------------ #
+def _get_record_ids(params):
+    """Return the IDs of the records a call works on, never any values"""
+    ids = params.get("ids")
+    if ids is None and params.get("args"):
+        ids = params["args"][0]
+    if isinstance(ids, int):
+        ids = [ids]
+    if not isinstance(ids, list) or not all(type(item) is int for item in ids):
+        return []
+    return ids[:20]
+
+
+def before_send_log(log, hint):
+    """Add the user and what he was doing to a Sentry log line.
+
+    Of the data of the call only model, method, record IDs and company IDs are
+    added. The query string is left out, because it can contain login tokens.
+    The login is left out when it may belong to someone else: for the superuser and
+    during an impersonation.
+    Lines without a request (cron jobs, server start) stay as they are.
+    """
+    try:
+        request = odoo.http.request
+        if not request:
+            return log
+        attributes = log["attributes"]
+        uid = request.env.uid if request.env is not None else request.session.uid
+        if uid:
+            attributes["user.id"] = str(uid)
+        # After "become superuser" or an impersonation, the session has a new user
+        # ID, but still the login of the person who signed in
+        switched = uid == odoo.SUPERUSER_ID or request.session.get(
+            "impersonate_from_uid"
+        )
+        if uid and request.session.uid == uid and not switched:
+            attributes["user.email"] = request.session.login or ""
+        attributes["url.path"] = request.httprequest.path
+
+        params = request.params
+        model = params.get("model") or params.get("__model__")
+        method = params.get("method") or params.get("__method__")
+        if isinstance(model, str) and isinstance(method, str):
+            attributes["odoo.model"] = model
+            attributes["odoo.method"] = method
+            record_ids = _get_record_ids(params)
+            if record_ids:
+                attributes["odoo.record_ids"] = ",".join(map(str, record_ids))
+            context = (params.get("kwargs") or params).get("context") or {}
+            company_ids = _get_record_ids({"ids": context.get("allowed_company_ids")})
+            if company_ids:
+                attributes["odoo.company_ids"] = ",".join(map(str, company_ids))
+    except Exception:  # pylint: disable=broad-except
+        # Logging must never break a request
+        return log
+    return log
+
+
+# ---------------------------------- END ----------------------------------------- #
+
+
 def get_odoo_commit(odoo_dir):
     """Attempts to get Odoo git commit from :param:`odoo_dir`."""
     if not odoo_dir:
@@ -153,6 +214,7 @@ def initialize_sentry(config):  # noqa: C901
             config.get("sentry_logging_level", const.DEFAULT_LOG_LEVEL),
             config.get("sentry_logs_level", const.DEFAULT_LOG_LEVEL),
         )
+        options["before_send_log"] = before_send_log
     # ---------------------------------- END ----------------------------------------- #
 
     exclude_loggers = const.split_multiple(
