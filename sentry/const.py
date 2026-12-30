@@ -65,7 +65,7 @@ def select_transport(name=DEFAULT_TRANSPORT):
     }.get(name, HttpTransport)
 
 
-def get_sentry_logging(level=DEFAULT_LOG_LEVEL):
+def get_sentry_logging(level=DEFAULT_LOG_LEVEL, logs_level=DEFAULT_LOG_LEVEL):
     if level not in LOG_LEVEL_MAP:
         level = DEFAULT_LOG_LEVEL
 
@@ -82,7 +82,12 @@ def get_sentry_logging(level=DEFAULT_LOG_LEVEL):
     elif level == "critical":
         event_level_value = logging.CRITICAL
 
-    return LoggingIntegration(level=LOG_LEVEL_MAP[level], event_level=event_level_value)
+    return LoggingIntegration(
+        level=LOG_LEVEL_MAP[level],
+        event_level=event_level_value,
+        # Only used when `sentry_logs_enabled` is set
+        sentry_logs_level=LOG_LEVEL_MAP.get(logs_level, logging.WARNING),
+    )
     # ---------------------------------- END ----------------------------------------- #
 
 def get_sentry_options():
